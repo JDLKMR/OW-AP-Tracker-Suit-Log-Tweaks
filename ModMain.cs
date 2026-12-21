@@ -9,7 +9,7 @@ using UnityEngine;
 namespace APTrackerSuitLogTweaks;
 
 /// <summary>
-/// Small companion mod for Ixrec.ArchipelagoRandomizer and dgarro.SuitLog. It does three things:
+/// Small companion mod for Ixrec.ArchipelagoRandomizer and dgarro.SuitLog. It does four things:
 ///
 ///   1. (AP Randomizer) When you back out of a category in the AP Tracker, put the cursor back on that
 ///      category instead of the top of the list.
@@ -18,6 +18,7 @@ namespace APTrackerSuitLogTweaks;
 ///      restore it when you come back. The Ship Log always starts from the top.
 ///   3. (Suit Log) Opening the Suit Log with the d-pad "up" button no longer also counts as pressing "up"
 ///      in the list (which used to throw the cursor to the bottom of the list).
+///   4. (AP Randomizer + Suit Log) Same as 2, for the AP Inventory's item list.
 ///
 /// Everything is done by reflection at runtime, so there is no compile-time dependency on either mod,
 /// and each tweak simply does nothing if the mod it needs isn't installed.
@@ -29,6 +30,7 @@ public class ModMain : ModBehaviour
     private const string ApModUniqueName = "Ixrec.ArchipelagoRandomizer";
     private const string SuitLogModUniqueName = "dgarro.SuitLog";
     private const string ChecklistModeTypeName = "ArchipelagoRandomizer.InGameTracker.APChecklistMode";
+    private const string InventoryModeTypeName = "ArchipelagoRandomizer.InGameTracker.APInventoryMode";
 
     private void Start()
     {
@@ -61,6 +63,13 @@ public class ModMain : ModBehaviour
             if (type != null)
             {
                 ApTrackerPatches.Install(type);
+
+                // Same assembly as the tracker, so it's loaded by now if it exists at all
+                Type inventoryType = AccessTools.TypeByName(InventoryModeTypeName);
+                if (inventoryType != null)
+                    ApInventoryPatches.Install(inventoryType);
+                else
+                    Log("Couldn't find the AP Inventory code, so it won't be patched.", MessageType.Warning);
                 yield break;
             }
             yield return new WaitForSeconds(0.5f);
@@ -388,12 +397,25 @@ internal static class ApTrackerPatches
             if (wrapper == null) return;
 
             setIndexMethod.Invoke(wrapper, new object[] { __state });
-            updateListUIMethod.Invoke(wrapper, null);
             selectItemMethod.Invoke(__instance, new object[] { __state });
+            RefreshList(wrapper);
         }
         catch (Exception e)
         {
             ModMain.Log("Postfix failed: " + e, MessageType.Error);
+        }
+    }
+
+    // The AP mod's Suit Log list wrapper doesn't implement UpdateListUI (it throws). That's fine:
+    // the Suit Log redraws the list on its next update anyway. The Ship Log's wrapper does implement it.
+    private static void RefreshList(object wrapper)
+    {
+        try
+        {
+            updateListUIMethod.Invoke(wrapper, null);
+        }
+        catch (TargetInvocationException e) when (e.InnerException is NotImplementedException)
+        {
         }
     }
 
@@ -425,6 +447,118 @@ internal static class ApTrackerPatches
         catch (Exception e)
         {
             ModMain.Log("ExitMode prefix failed: " + e, MessageType.Error);
+        }
+    }
+}
+
+/// <summary>
+/// Tweak 4: the AP Inventory's item list, remembered between Suit Log sessions.
+/// The Suit Log's d-pad fix (tweak 3) already covers this list, since all Suit Log lists share one navigator.
+/// </summary>
+internal static class ApInventoryPatches
+{
+    private static bool installed;
+
+    private static FieldInfo wrapperField;
+    private static FieldInfo visibleItemsField;
+    private static MethodInfo selectItemMethod;
+    private static MethodInfo getIndexMethod;
+    private static MethodInfo setIndexMethod;
+
+    // Only ever read/written while the Suit Log is open, so the Ship Log always starts at the top.
+    private static int lastSuitLogIndex = -1;
+
+    internal static void Install(Type modeType)
+    {
+        if (installed) return;
+
+        try
+        {
+            MethodBase enterMode = AccessTools.Method(modeType, "EnterMode");
+            MethodBase exitMode = AccessTools.Method(modeType, "ExitMode");
+            wrapperField = AccessTools.Field(modeType, "Wrapper");
+            visibleItemsField = AccessTools.Field(modeType, "VisibleItemEntries");
+            selectItemMethod = AccessTools.Method(modeType, "SelectItem", new[] { typeof(int) });
+
+            if (wrapperField != null)
+            {
+                getIndexMethod = AccessTools.Method(wrapperField.FieldType, "GetSelectedIndex");
+                setIndexMethod = AccessTools.Method(wrapperField.FieldType, "SetSelectedIndex", new[] { typeof(int) });
+            }
+
+            string missing = "";
+            if (enterMode == null) missing += " EnterMode";
+            if (exitMode == null) missing += " ExitMode";
+            if (wrapperField == null) missing += " Wrapper";
+            if (visibleItemsField == null) missing += " VisibleItemEntries";
+            if (selectItemMethod == null) missing += " SelectItem";
+            if (getIndexMethod == null) missing += " GetSelectedIndex";
+            if (setIndexMethod == null) missing += " SetSelectedIndex";
+            if (missing != "")
+            {
+                ModMain.Log("The AP mod's code has changed, couldn't find:" + missing + ". The AP Inventory wasn't patched.", MessageType.Warning);
+                return;
+            }
+
+            Shared.Harmony.Patch(
+                enterMode,
+                postfix: new HarmonyMethod(AccessTools.Method(typeof(ApInventoryPatches), nameof(EnterPostfix))));
+            Shared.Harmony.Patch(
+                exitMode,
+                prefix: new HarmonyMethod(AccessTools.Method(typeof(ApInventoryPatches), nameof(ExitPrefix))));
+
+            installed = true;
+            ModMain.Log("Patched the AP Inventory.", MessageType.Success);
+        }
+        catch (Exception e)
+        {
+            ModMain.Log("Failed to patch the AP Inventory: " + e, MessageType.Error);
+        }
+    }
+
+    private static bool IsValidIndex(int index)
+    {
+        ICollection items = visibleItemsField.GetValue(null) as ICollection;
+        return items != null && index >= 0 && index < items.Count;
+    }
+
+    // The AP mod has just put the cursor at the top; move it back to where it was.
+    // The Suit Log redraws the list itself on its next update.
+    private static void EnterPostfix(object __instance)
+    {
+        try
+        {
+            if (!SuitLogBridge.IsOpen() || !IsValidIndex(lastSuitLogIndex)) return;
+
+            object wrapper = wrapperField.GetValue(__instance);
+            if (wrapper == null) return;
+
+            setIndexMethod.Invoke(wrapper, new object[] { lastSuitLogIndex });
+            selectItemMethod.Invoke(__instance, new object[] { lastSuitLogIndex });
+        }
+        catch (Exception e)
+        {
+            ModMain.Log("AP Inventory EnterMode postfix failed: " + e, MessageType.Error);
+        }
+    }
+
+    // The AP Inventory is being left (Suit Log closed, or switched to another Suit Log mode).
+    private static void ExitPrefix(object __instance)
+    {
+        try
+        {
+            if (!SuitLogBridge.IsOpen()) return; // Ship Log: never remembered
+
+            object wrapper = wrapperField.GetValue(__instance);
+            if (wrapper == null) return;
+
+            int index = (int)getIndexMethod.Invoke(wrapper, null);
+            if (IsValidIndex(index))
+                lastSuitLogIndex = index;
+        }
+        catch (Exception e)
+        {
+            ModMain.Log("AP Inventory ExitMode prefix failed: " + e, MessageType.Error);
         }
     }
 }
